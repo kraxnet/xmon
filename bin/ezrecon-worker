@@ -1,0 +1,27 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "bundler/setup"
+require "umrath/agents"
+require_relative "../lib/xmon/umrath_worker_handlers"
+
+$stdout.sync = true
+$stderr.sync = true
+
+client = Umrath::Agents::HttpClient.new(
+  base_url: ENV.fetch("UMRATH_URL"),
+  caller_id: "ezrecon-worker"
+)
+worker = Umrath::Agents::Worker.new(
+  client: client,
+  project_id: ENV.fetch("UMRATH_PROJECT_ID", "ezop"),
+  logger: $stdout,
+  batch_size: 1,
+  lease_seconds: Integer(ENV.fetch("WORKER_LEASE_SEC", "300")),
+  heartbeat_interval_seconds: Integer(ENV.fetch("WORKER_HEARTBEAT_SEC", "30")),
+  poll_interval_ms: Integer(ENV.fetch("WORKER_POLL_MS", "5000"))
+)
+EzreconWorkerHandlers.register(worker)
+
+%w[INT TERM].each { |signal| Signal.trap(signal) { worker.stop } }
+worker.run

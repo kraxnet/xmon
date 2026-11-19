@@ -17,7 +17,7 @@
 #   EZRECON_OUTPUT_DIR    — path to ezrecon/output with .md pages
 #                           (default: ../ezrecon/output)
 #   REPLAY                — set to "1" to ignore checkpoint and replay all
-#                           (default: 1 — always replay for standalone usage)
+#                           (default: 0 — incremental)
 #
 
 require "bundler/setup"
@@ -30,7 +30,7 @@ project_id = ENV.fetch("UMRATH_PROJECT_ID", "ezop")
 output_dir = ENV.fetch("EZRECON_OUTPUT_DIR") {
   File.expand_path("../../ezrecon/output", __dir__)
 }
-replay = %w[1 true yes].include?(ENV.fetch("REPLAY", "1"))
+replay = %w[1 true yes].include?(ENV.fetch("REPLAY", "0"))
 
 # ─── Setup Inventory ──────────────────────────────────────────────
 

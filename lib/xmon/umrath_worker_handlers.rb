@@ -18,7 +18,7 @@ require "uri"
 #   Layer 2 (Evaluate) — see umrath_evaluator.rb
 #     Command reads raw scan events, compares with previous observations,
 #     and emits derived analytical events to the `recon-eval` bucket.
-#     This layer is fully replayable — delete eval streams and re-run.
+#     Replay rewinds progress and deduplicates already persisted outcomes.
 #
 # Raw events (Layer 1):
 #   DomainScanResult    → recon-scan/DomainScan/{domain_id}
@@ -49,6 +49,7 @@ module EzreconWorkerHandlers
       handlers.register("ezrecon.scan_domains",      method(:handle_scan_domains))
       handlers.register("ezrecon.scan_hostnames",     method(:handle_scan_hostnames))
       handlers.register("ezrecon.scan_certificates",  method(:handle_scan_certificates))
+      handlers.register("ezrecon.scan_services",      method(:handle_scan_services))
       handlers.register("ezrecon.scan_all",           method(:handle_scan_all))
       handlers.register("ezrecon.evaluate",           method(:handle_evaluate))
     end
@@ -61,7 +62,7 @@ module EzreconWorkerHandlers
       scanner = init_scanner
       scanner.domains
 
-      count = emit_domain_results
+      count = emit_domain_results(scanner)
       { success: true, result: { "domains_scanned" => count } }
     rescue StandardError => e
       failure_result("scan_domains_failed", e)
@@ -71,7 +72,7 @@ module EzreconWorkerHandlers
       scanner = init_scanner
       scanner.hostnames
 
-      count = emit_hostname_results
+      count = emit_hostname_results(scanner)
       { success: true, result: { "hostnames_scanned" => count } }
     rescue StandardError => e
       failure_result("scan_hostnames_failed", e)
@@ -82,10 +83,21 @@ module EzreconWorkerHandlers
       scanner.ipv4_certificates
       scanner.hostname_certificates
 
-      count = emit_tls_results
+      count = emit_tls_results(scanner)
       { success: true, result: { "endpoints_scanned" => count } }
     rescue StandardError => e
       failure_result("scan_certificates_failed", e)
+    end
+
+    def handle_scan_services(_command)
+      scanner = init_scanner
+      scanner.services
+      scanner.http_headers
+      count = emit_service_results(scanner)
+      http_count = emit_http_results(scanner)
+      { success: true, result: { "addresses_scanned" => count, "http_endpoints_scanned" => http_count } }
+    rescue StandardError => e
+      failure_result("scan_services_failed", e)
     end
 
     def handle_scan_all(_command)
@@ -96,19 +108,23 @@ module EzreconWorkerHandlers
       Xmon::Inventory::Page.output_dir = output_dir
       Xmon::Inventory::Generator.run(inventory_dir: inventory_dir)
 
-      scanner = Xmon::Inventory::Scanner.new
+      scanner = Xmon::Inventory::Scanner.new(inventory_dir: inventory_dir)
       scanner.domains
       scanner.asns
       scanner.hostnames
       scanner.ptr_records
+      scanner.services
       scanner.ipv4_certificates
       scanner.hostname_certificates
+      scanner.http_headers
 
       Xmon::Inventory::Page.reload
 
-      domain_count   = emit_domain_results
-      hostname_count = emit_hostname_results
-      tls_count      = emit_tls_results
+      domain_count   = emit_domain_results(scanner)
+      hostname_count = emit_hostname_results(scanner)
+      tls_count      = emit_tls_results(scanner)
+      service_count = emit_service_results(scanner)
+      http_count = emit_http_results(scanner)
 
       {
         success: true,
@@ -116,6 +132,8 @@ module EzreconWorkerHandlers
           "domains_scanned"   => domain_count,
           "hostnames_scanned" => hostname_count,
           "endpoints_scanned" => tls_count,
+          "addresses_scanned" => service_count,
+          "http_endpoints_scanned" => http_count,
         },
       }
     rescue StandardError => e
@@ -145,10 +163,9 @@ module EzreconWorkerHandlers
 
     # ─── Raw Event Emitters ──────────────────────────────────────────
 
-    def emit_domain_results
+    def emit_domain_results(scanner)
       count = 0
-      Xmon::Inventory::Page["domain"].each do |page|
-        next unless page["nameservers"] # skip unscanned
+      scanner.observations[:domain].each do |page|
         append_event(SCAN_BUCKET, "DomainScan", page.id, "DomainScanResult", {
           "domain_name" => page["name"],
           "nameservers" => page["nameservers"],
@@ -156,16 +173,18 @@ module EzreconWorkerHandlers
           "registrar"   => page["registrar"],
           "expires"     => page["expires"]&.to_s,
           "rdap_status" => page["status"]&.to_s,
-          "scanned_at"  => now,
-        }.compact)
+          "rdap_query_status" => page["rdap_query_status"]&.to_s,
+          "dns_status" => page["dns_status"]&.to_s,
+          "scanned_at"  => page["domain_scanned_at"],
+        })
         count += 1
       end
       count
     end
 
-    def emit_hostname_results
+    def emit_hostname_results(scanner)
       count = 0
-      Xmon::Inventory::Page["hostname"].each do |page|
+      scanner.observations[:hostname].each do |page|
         addresses = Array(page["address"])
         dns_status = page["status"]&.to_s
         dns_status ||= addresses.any? ? "ok" : "unknown"
@@ -173,52 +192,61 @@ module EzreconWorkerHandlers
           "hostname"   => page["hostname"],
           "addresses"  => addresses,
           "dns_status" => dns_status,
-          "scanned_at" => now,
+          "scanned_at" => page["dns_scanned_at"],
         }.compact)
         count += 1
       end
       count
     end
 
-    def emit_tls_results
+    def emit_tls_results(scanner)
       count = 0
-
-      # Portscan pages (hostname-based TLS scans)
-      Xmon::Inventory::Page["portscan"].each do |page|
-        append_event(SCAN_BUCKET, "TlsScan", page.id, "TlsScanResult", {
+      scanner.observations[:tls].each do |page, prefix, endpoint_id, port|
+        append_event(SCAN_BUCKET, "TlsScan", endpoint_id, "TlsScanResult", {
           "ip"             => page["ip"],
-          "port"           => page["port"] || 443,
+          "port"           => port,
           "hostname"       => page["hostname"],
-          "cert_serial"    => page["cert_sn"],
-          "cert_subject"   => page["name"],
-          "cert_issuer"    => page["issuer"],
-          "cert_not_after" => page["cert_not_after"]&.to_s,
-          "altnames"       => Array(page["altnames"]),
-          "server"         => page["server"],
-          "status_code"    => page["status_code"],
-          "tls_status"     => page["status"]&.to_s || "unknown",
-          "scanned_at"     => now,
-        }.compact)
-        count += 1
-      end
-
-      # IPv4 direct TLS scans (p443_ prefixed fields)
-      Xmon::Inventory::Page["ipv4"].each do |page|
-        next unless page["p443_status"]
-        append_event(SCAN_BUCKET, "TlsScan", "ipv4-#{page.id}-443", "TlsScanResult", {
-          "ip"             => page["ip"],
-          "port"           => 443,
-          "cert_serial"    => page["p443_cert_sn"],
-          "cert_subject"   => page["p443_name"],
-          "cert_issuer"    => page["p443_issuer"],
-          "cert_not_after" => page["p443_cert_not_after"]&.to_s,
-          "tls_status"     => page["p443_status"]&.to_s || "unknown",
-          "scanned_at"     => now,
+          "cert_serial"    => page["#{prefix}cert_sn"],
+          "cert_sha256"    => page["#{prefix}cert_sha256"],
+          "cert_subject"   => page["#{prefix}name"],
+          "cert_issuer"    => page["#{prefix}issuer"],
+          "cert_not_before" => page["#{prefix}cert_not_before"]&.to_s,
+          "cert_not_after" => page["#{prefix}cert_not_after"]&.to_s,
+          "altnames"       => Array(page["#{prefix}altnames"]),
+          "server"         => page["#{prefix}server"],
+          "status_code"    => page["#{prefix}status_code"],
+          "http_headers"   => page["#{prefix}headers"],
+          "http_status"    => page["#{prefix}http_status"],
+          "tls_status"     => page["#{prefix}status"]&.to_s || "unknown",
+          "scanned_at"     => page["#{prefix}scanned_at"],
         }.compact)
         count += 1
       end
 
       count
+    end
+
+    def emit_service_results(scanner)
+      scanner.observations[:services].each do |page|
+        append_event(SCAN_BUCKET, "ServiceScan", page.id, "ServiceScanResult", {
+          "ip" => page["ip"], "states" => page["tcp_states"],
+          "scan_status" => page["service_status"], "profile" => "common-tcp-v1",
+          "scanned_at" => page["services_scanned_at"]
+        })
+      end
+      scanner.observations[:services].size
+    end
+
+    def emit_http_results(scanner)
+      scanner.observations[:http].each do |page|
+        append_event(SCAN_BUCKET, "HttpScan", page.id, "HttpScanResult", {
+          "ip" => page["ip"], "port" => page["port"],
+          "http_headers" => page["headers"], "status_code" => page["status_code"],
+          "http_status" => page["http_status"] || page["status"]&.to_s,
+          "scanned_at" => page["scanned_at"]
+        })
+      end
+      scanner.observations[:http].size
     end
 
     # ─── Scanner Setup ───────────────────────────────────────────────

@@ -2,6 +2,7 @@ require "yaml"
 require "fileutils"
 require "cuid2"
 require "netaddr"
+require "date"
 
 module Xmon
   module Inventory
@@ -13,7 +14,7 @@ module Xmon
       end
 
       def hostnames
-        d = YAML.load(File.read(File.join(inventory_dir, "hostnames.yml")))
+        d = YAML.safe_load(File.read(File.join(inventory_dir, "hostnames.yml")), permitted_classes: [Date, Time], aliases: false)
         FileUtils.mkdir_p("#{Page.output_dir}/hostnames")
         d.each do |entry|
           Page.new(entry["id"], "#{Page.output_dir}/hostnames").update(entry.merge("_type" => "hostname")).save
@@ -21,7 +22,7 @@ module Xmon
       end
 
       def domains
-        d = YAML.load(File.read(File.join(inventory_dir, "domains.yml")))
+        d = YAML.safe_load(File.read(File.join(inventory_dir, "domains.yml")), permitted_classes: [Date, Time], aliases: false)
         FileUtils.mkdir_p("#{Page.output_dir}/domains")
         d.each do |entry|
           Page.new(entry["id"], "#{Page.output_dir}/domains").update(entry.merge("_type" => "domain")).save
@@ -29,7 +30,7 @@ module Xmon
       end
 
       def ranges
-        d = YAML.load(File.read(File.join(inventory_dir, "ip_ranges.yml")))
+        d = YAML.safe_load(File.read(File.join(inventory_dir, "ip_ranges.yml")), permitted_classes: [Date, Time], aliases: false)
         FileUtils.mkdir_p("#{Page.output_dir}/ip_ranges")
 
         d.each do |entry|
@@ -39,12 +40,12 @@ module Xmon
         Page.reload
 
         FileUtils.mkdir_p("#{Page.output_dir}/ipv4s")
-        Page["ip_range"].each do |range|
+        addresses = Page["ipv4"].to_h { |page| [page["ip"], page] }
+        d.each do |range|
           net = NetAddr::IPv4Net.parse(range["cidr"])
           (0...net.len).map { |i| net.nth(i).to_s }.each do |ip|
-            page = Page.find { |p| p["_type"] == "ipv4" && p["ip"] == ip }
-            page ||= Page.new(Cuid2.generate, "#{Page.output_dir}/ipv4s").update("_type" => "ipv4", "ip" => ip)
-            page.update("ip_range" => range.id).save
+            page = addresses[ip] ||= Page.new(Cuid2.generate, "#{Page.output_dir}/ipv4s").update("_type" => "ipv4", "ip" => ip)
+            page.update("ip_range" => range.fetch("id")).save
           end
         end
       end

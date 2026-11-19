@@ -124,6 +124,7 @@ PLATFORMS
 DEPENDENCIES
   cuid2!
   dnsruby!
+  minitest (~> 5.0)
   pry
   rake (~> 13.0)
   standard (~> 1.3)

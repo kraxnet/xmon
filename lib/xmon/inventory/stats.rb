@@ -34,7 +34,8 @@ module Xmon
         end
 
         print_header("TLS certificates")
-        Page["portscan"].group_by { |p| p["cert_sn"] }.sort_by { |_k, v| v.size }.reverse.each do |certificate, pages|
+        Page["portscan"].select { |p| p["cert_sha256"] && p["status"].to_s == "ok" }
+          .group_by { |p| p["cert_sha256"] }.sort_by { |_k, v| v.size }.reverse.each do |certificate, pages|
           print_results(certificate, pages)
         end
 

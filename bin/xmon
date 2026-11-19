@@ -43,7 +43,7 @@ when "generate"
 
 when "scan"
   Xmon::Inventory::Page.output_dir = opts[:output]
-  Xmon::Inventory::Scanner.run
+  Xmon::Inventory::Scanner.run(inventory_dir: opts[:inventory] || ENV.fetch("EZRECON_INVENTORY_DIR", Dir.pwd))
   puts "Scan complete."
 
 when "stats"

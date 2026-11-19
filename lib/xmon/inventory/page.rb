@@ -1,5 +1,6 @@
 require "yaml"
 require "fileutils"
+require "date"
 
 module Xmon
   module Inventory
@@ -24,7 +25,7 @@ module Xmon
         if File.exist?(path_for(@id))
           raw = File.read(path_for(@id))
           if raw =~ /^(---\s*\n.*?\n?)^(---\s*$\n?)(.*)/m
-            @frontmatter = YAML.load($1)
+            @frontmatter = YAML.safe_load($1, permitted_classes: [Date, Time, Symbol], aliases: false)
             @content = $3
           else
             raise "No frontmatter in #{path_for(@id)}"

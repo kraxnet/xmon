@@ -4,78 +4,30 @@ require "httparty"
 require "dnsruby"
 require "openssl"
 require "timeout"
+require "ipaddr"
+require "date"
+require "json"
+require "uri"
+require_relative "../endpoint_probe"
+require_relative "../service_probe"
 
 module Xmon
   module Inventory
     class Scanner
+      attr_reader :observations
+
+      def initialize(inventory_dir: ENV.fetch("EZRECON_INVENTORY_DIR", Dir.pwd))
+        @inventory_dir = inventory_dir
+        @observations = Hash.new { |hash, key| hash[key] = [] }
+      end
+
       def fetch_ssl(host, name = nil, port = 443)
-        ctx = OpenSSL::SSL::SSLContext.new
-        begin
-          sock = Timeout.timeout(10) { TCPSocket.new(host, port) }
-        rescue Timeout::Error
-          return { status: :socket_timeout }
-        rescue Errno::ENETUNREACH, Errno::EHOSTUNREACH
-          return { status: :unreachable }
-        rescue IO::TimeoutError
-          return { status: :timeout }
-        rescue Errno::ECONNREFUSED
-          return { status: :refused }
-        end
-
-        ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
-        ssl.hostname = name if name
-        ssl.sync_close = true
-        begin
-          Timeout.timeout(15) { ssl.connect }
-        rescue Timeout::Error
-          return { status: :connect_timeout }
-        rescue OpenSSL::SSL::SSLError
-          return { status: :ssl_error }
-        rescue Errno::ECONNRESET
-          return { status: :reset }
-        end
-
-        cert = ssl.peer_cert
-        request = "GET / HTTP/1.1\r\nHost: #{name || host}\r\nConnection: close\r\n\r\n"
-        ssl.write request
-
-        begin
-          header = ssl.gets("\r\n\r\n")
-          body = Timeout.timeout(30) { ssl.read }
-        rescue Timeout::Error
-          return { status: :read_timeout }
-        rescue OpenSSL::SSL::SSLError
-          body = ""
-        end
-
-        return { status: :no_header } unless header
-
-        status_line, header_rest = header.split("\r\n", 2)
-        _protocol, status_code, _status_text = status_line.split(" ", 3)
-        cn = cert.subject.to_s.split("/CN=")[1]
-        altnames = cert.extensions
-          .select { |a| a.oid == "subjectAltName" }
-          .flat_map { |a| a.value.split(", ") }
-          .map { |a| a.split("DNS:")[1] } - [cn]
-        issuer_cn = cert.issuer.to_s.split("/CN=")[1]
-        issuer_o  = cert.issuer.to_a.find { |a| a[0] == "O" }&.dig(1)
-
-        {
-          cert_sn: cert.serial.to_s(16),
-          cert_not_after: cert.not_after.utc.iso8601,
-          cert_not_before: cert.not_before.utc.iso8601,
-          issuer: issuer_o || issuer_cn,
-          status_code: status_code.to_i,
-          name: cn,
-          altnames: altnames,
-          headers: header_rest.split("\r\n").map { |a| a.split(": ", 2) }.to_h,
-          body: body
-        }
+        EndpointProbe.new.fetch(host, name, port)
       end
 
       def ptr_records
-        resolver = Dnsruby::Resolver.new
-        Page["ipv4"].each do |page|
+        resolver = Dnsruby::Resolver.new(query_timeout: 10, packet_timeout: 3, retry_times: 1)
+        pages("ipv4").each do |page|
           puts "PTR #{page["ip"]}"
           begin
             names = resolver.query(page["ip"], "PTR").answer.map { |a| a.rdata.to_s }
@@ -88,10 +40,10 @@ module Xmon
       end
 
       def asns
-        Page["ip_range"].each do |page|
+        pages("ip_range").each do |page|
           print "ASN #{page["cidr"]}"
           begin
-            response = HTTParty.get("https://rdap.db.ripe.net/ip/#{page["cidr"].split("/").first}")
+            response = HTTParty.get("https://rdap.db.ripe.net/ip/#{page["cidr"].split("/").first}", timeout: 10)
             data = JSON.parse(response.body, symbolize_names: true)
             asn_str = data.dig(:name) || "unknown"
             page.update("netname" => asn_str).save
@@ -109,112 +61,149 @@ module Xmon
       end
 
       def hostnames
-        resolver = Dnsruby::Resolver.new
-        Page["hostname"].each do |page|
+        resolver = Dnsruby::Resolver.new(query_timeout: 10, packet_timeout: 3, retry_times: 1)
+        pages("hostname").each do |page|
           puts "DNS #{page["hostname"]}"
           previous_addresses = [page["address"]].flatten.compact
           begin
-            addresses = resolver.query(page["hostname"], "A").answer
-              .select { |a| a.respond_to?(:address) }
-              .map { |a| a.address.to_s }.sort
-            addresses = addresses.first if addresses.size == 1
-            page.update(address: addresses).save unless addresses.empty?
-
-            # Forward to Umrath
-            @umrath&.hostname_resolved(page, previous_addresses)
+            addresses = %w[A AAAA].flat_map do |type|
+              resolver.query(page["hostname"], type).answer
+                .select { |answer| answer.respond_to?(:address) }
+                .map { |answer| answer.address.to_s }
+            end.uniq.sort
+            page.update(address: addresses, status: addresses.empty? ? :no_records : :ok)
           rescue Dnsruby::NXDomain
             puts "  NXDOMAIN"
-            page.update(address: nil, status: :nxdomain).save
-          rescue Dnsruby::ServFail, Dnsruby::Refused => e
+            page.update(address: [], status: :nxdomain)
+          rescue Dnsruby::ResolvError, Timeout::Error => e
             puts "  #{e.class}"
+            page.update(address: nil, status: :dns_error)
           end
+          page.update(dns_scanned_at: Time.now.utc.iso8601(3)).save
+          observations[:hostname] << page
+          @umrath&.hostname_resolved(page, previous_addresses: previous_addresses)
         end
       end
 
       def domains
-        Page["domain"].each do |domain|
+        resolver = Dnsruby::Resolver.new(query_timeout: 10, packet_timeout: 3, retry_times: 1)
+        pages("domain").each do |domain|
           puts "NS #{domain["name"]}"
           begin
-            resolver = Dnsruby::Resolver.new
             nameservers = resolver.query(domain["name"], "NS").answer
-              .map { |a| a.rdata.to_s.chomp(".") }.uniq.sort
-            domain.update(nameservers: nameservers).save unless nameservers.empty?
-          rescue Dnsruby::NXDomain, Dnsruby::ServFail, Dnsruby::Refused => e
+              .select { |answer| answer.type.to_s == "NS" }
+              .map { |answer| answer.nsdname.to_s.chomp(".") }.uniq.sort
+            domain.update(nameservers: nameservers, dns_status: :ok)
+          rescue Dnsruby::NXDomain
+            domain.update(nameservers: [], dns_status: :nxdomain)
+          rescue Dnsruby::ResolvError, Timeout::Error => e
             puts "  #{e.class}"
+            domain.update(nameservers: nil, dns_status: :dns_error)
           end
-        end
-
-        Page["domain"].select { |p| p["name"].end_with?(".cz") }.shuffle.each do |domain|
           puts "RDAP #{domain["name"]}"
+          domain.update(registrant: nil, registrar: nil, expires: nil, status: nil)
           begin
-            response = HTTParty.get("https://rdap.nic.cz/domain/#{domain["name"]}")
-            data = JSON.parse(response.body, symbolize_names: true)
-            domain.update(
-              registrant: data[:entities].detect { |a| a[:roles] == ["registrant"] }&.dig(:handle),
-              registrar: data[:entities].detect { |a| a[:roles] == ["registrar"] }&.dig(:handle),
-              nameservers: data[:nameservers]&.map { |a| a[:ldhName] }&.sort,
-              expires: data[:events]&.detect { |a| a[:eventAction] == "expiration" }&.dig(:eventDate)&.slice(0, 10),
-              status: data[:status]&.map { |s| s.split(" ").join("_") }&.sort&.join("_")&.to_sym
-            ).save
-
-            # Forward to Umrath
-            @umrath&.domain_scanned(domain)
-          rescue JSON::ParserError
-            puts "  JSON parse error, skipping"
-          rescue => e
-            puts "  error: #{e.message}"
+            root = domain["name"].end_with?(".cz") ? "https://rdap.nic.cz" : "https://rdap.org"
+            response = HTTParty.get("#{root}/domain/#{URI.encode_www_form_component(domain["name"])}", timeout: 10, limit: 5)
+            if response.code == 200
+              data = JSON.parse(response.body)
+              raise TypeError, "Not an RDAP domain response" unless data.is_a?(Hash) && data["objectClassName"] == "domain"
+              entities = Array(data["entities"])
+              domain.update(
+                registrant: entities.find { |entry| Array(entry["roles"]).include?("registrant") }&.dig("handle"),
+                registrar: entities.find { |entry| Array(entry["roles"]).include?("registrar") }&.dig("handle"),
+                expires: Array(data["events"]).find { |entry| entry["eventAction"] == "expiration" }&.dig("eventDate"),
+                status: Array(data["status"]).sort.join("_"),
+                rdap_query_status: :ok
+              )
+            else
+              domain.update(rdap_query_status: "http_#{response.code}")
+            end
+          rescue JSON::ParserError, TypeError => e
+            warn "RDAP #{domain["name"]}: #{e.class}"
+            domain.update(rdap_query_status: :invalid_data)
+          rescue Timeout::Error, SocketError, SystemCallError, OpenSSL::SSL::SSLError => e
+            warn "RDAP #{domain["name"]}: #{e.class}"
+            domain.update(rdap_query_status: :request_error)
           end
+          domain.update(domain_scanned_at: Time.now.utc.iso8601(3)).save
+          observations[:domain] << domain
+          @umrath&.domain_scanned(domain)
         end
       end
 
       def update_page_ssl(page, ssl, prefix = "")
-        if ssl[:status]
-          page.update("#{prefix}status" => ssl[:status])
-        else
-          page.update("#{prefix}status" => :ok)
-          page.update("#{prefix}cert_sn" => ssl[:cert_sn])
-          page.update("#{prefix}cert_not_after" => ssl[:cert_not_after])
-          page.update("#{prefix}cert_not_before" => ssl[:cert_not_before])
-          page.update("#{prefix}issuer" => ssl[:issuer])
-          page.update("#{prefix}name" => ssl[:name])
-          page.update("#{prefix}status_code" => ssl[:status_code])
-          page.update("#{prefix}server" => ssl.dig(:headers, "Server"))
-          page.update("#{prefix}altnames" => ssl[:altnames]) if ssl[:altnames]&.any?
-          page.update("#{prefix}location" => ssl[:headers]["Location"]) if ssl.dig(:headers, "Location")
+        %i[status cert_sha256 cert_sn cert_not_after cert_not_before issuer name status_code altnames headers http_status].each do |key|
+          page.update("#{prefix}#{key}" => ssl[key])
         end
+        page.update(
+          "#{prefix}server" => ssl.dig(:headers, "server")&.join(", "),
+          "#{prefix}location" => ssl.dig(:headers, "location")&.first,
+          "#{prefix}scanned_at" => Time.now.utc.iso8601(3)
+        )
       end
 
       def ipv4_certificates
-        Page["ipv4"].select { |a| a["status"] == :up }.shuffle.each do |page|
-          puts "SSL #{page["ip"]}"
-          ssl = fetch_ssl(page["ip"])
-          update_page_ssl(page, ssl, "p443_")
-          page.save
-
-          # Forward to Umrath
-          @umrath&.address_scanned(page, nil)
+        pages("ipv4").each do |page|
+          tls_ports(page).each do |port|
+            puts "SSL #{page["ip"]}:#{port}"
+            update_page_ssl(page, fetch_ssl(page["ip"], nil, port), "p#{port}_")
+            page.save
+            observations[:tls] << [page, "p#{port}_", "ipv4-#{page.id}-#{port}", port]
+          end
+          @umrath&.address_scanned(page, previous_ptr: nil)
         end
       end
 
       def hostname_certificates
         FileUtils.mkdir_p("#{Page.output_dir}/portscans")
-        Page["hostname"].shuffle.each do |page|
+        addresses = pages("ipv4").to_h { |page| [page["ip"], page] }
+        pages("hostname").each do |page|
           puts "SSL #{page["hostname"]} #{[page["address"]].flatten.join(",")}"
           [page["address"]].flatten.compact.each do |ip|
-            ps = Page.find { |p| p["_type"] == "portscan" && p["ip"] == ip && p["port"] == 443 && p["hostname"] == page["hostname"] }
-            ps ||= Page.new(Cuid2.generate, "#{Page.output_dir}/portscans").update("_type" => "portscan", "ip" => ip, "port" => 443, "hostname" => page["hostname"])
-            ssl = fetch_ssl(ip, page["hostname"])
-            update_page_ssl(ps, ssl)
-            ps.save
-
-            # Forward to Umrath
-            @umrath&.certificate_discovered(ps)
+            ports = addresses[ip] ? tls_ports(addresses[ip]) : [443]
+            ports.each do |port|
+              ps = Page.find { |p| p["_type"] == "portscan" && p["ip"] == ip && p["port"] == port && p["hostname"] == page["hostname"] }
+              ps ||= Page.new(Cuid2.generate, "#{Page.output_dir}/portscans").update("_type" => "portscan", "ip" => ip, "port" => port, "hostname" => page["hostname"])
+              update_page_ssl(ps, fetch_ssl(ip, page["hostname"], port))
+              ps.save
+              observations[:tls] << [ps, "", ps.id, port]
+              @umrath&.certificate_discovered(ps)
+            end
           end
         end
       end
 
-      def self.run
-        scanner = new
+      def services
+        probe = ServiceProbe.new
+        pages("ipv4").each do |page|
+          known = Array(page["known_tcp_ports"]) + (page["tcp_states"] || {}).select { |_port, state| state == "open" }.keys
+          result = probe.fetch(page["ip"], known)
+          known |= result[:states].select { |_port, state| state == "open" }.keys
+          page.update(
+            tcp_states: result[:states], known_tcp_ports: known.map { |port| Integer(port) }.uniq.sort,
+            service_status: result[:status], services_scanned_at: Time.now.utc.iso8601(3)
+          ).save
+          observations[:services] << page
+        end
+      end
+
+      def http_headers
+        FileUtils.mkdir_p("#{Page.output_dir}/http")
+        pages("ipv4").each do |address|
+          (address["tcp_states"] || {}).each do |port, state|
+            next unless state == "open" && EndpointProbe::HTTP_PORTS.include?(port.to_i)
+            page = Page.new("ipv4-#{address.id}-#{port}", "#{Page.output_dir}/http")
+              .update("_type" => "http", "ip" => address["ip"], "port" => port.to_i)
+            update_page_ssl(page, EndpointProbe.new.fetch(address["ip"], nil, port.to_i, tls: false))
+            page.save
+            observations[:http] << page
+          end
+        end
+      end
+
+      def self.run(inventory_dir: ENV.fetch("EZRECON_INVENTORY_DIR", Dir.pwd))
+        scanner = new(inventory_dir: inventory_dir)
 
         # Initialize Umrath adapter if configured
         if ENV["UMRATH_URL"]
@@ -236,6 +225,33 @@ module Xmon
         if scanner.instance_variable_get(:@umrath)
           stats = scanner.instance_variable_get(:@umrath).stats
           puts "\nUmrath: #{stats[:forwarded]} events forwarded, #{stats[:errors]} errors"
+        end
+      end
+
+      private
+
+      def tls_ports(page)
+        states = page["tcp_states"]
+        open_ports = (states || {}).select { |port, state| state == "open" && EndpointProbe::TLS_PORTS.include?(port.to_i) }.keys.map(&:to_i)
+        previous_ports = page.frontmatter.keys.map { |key| key.match(/\Ap([0-9]+)_cert_sha256\z/)&.[](1)&.to_i }.compact
+        ([443] + open_ports + previous_ports).uniq
+      end
+
+      def pages(type)
+        file, field = {
+          "domain" => ["domains.yml", "name"], "hostname" => ["hostnames.yml", "hostname"],
+          "ip_range" => ["ip_ranges.yml", "cidr"], "ipv4" => ["ip_ranges.yml", "cidr"]
+        }.fetch(type)
+        entries = YAML.safe_load(File.read(File.join(@inventory_dir, file)), permitted_classes: [Date, Time], aliases: false)
+        raise "Inventory must contain a list: #{file}" unless entries.is_a?(Array)
+        if type == "ipv4"
+          ranges = entries.map { |entry| IPAddr.new(entry.fetch("cidr")) }
+          return Page[type].select { |page| ranges.any? { |range| range.include?(IPAddr.new(page["ip"])) } }
+        end
+        entries.map do |entry|
+          page = Page[type].find { |candidate| candidate.id == entry.fetch("id") && candidate[field] == entry.fetch(field) }
+          raise "Inventory page missing or stale; run generate first (#{type}/#{entry["id"]})" unless page
+          page
         end
       end
     end
